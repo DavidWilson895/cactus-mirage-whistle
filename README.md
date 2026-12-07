@@ -1,91 +1,80 @@
-# Cactus on Render — Mirage + Whistle only
+# Whistle on Render — speech to text, free tier, no card
 
-One free Render web service, no card. Mirage (image understanding) and Whistle (speech to text). One model resident at a time; uploaded files deleted after every call.
+One Render web service running Cactus Whistle (16.9 MB ASR model). Any common audio format in, transcript + word timings out.
 
 ## Files
 
 | File | What it is |
 |---|---|
-| `app.py` | FastAPI: `/describe`, `/transcribe`, `/extract`, `/health`, `/unload` |
-| `Dockerfile` | Bakes Mirage + Whistle weights at build (no re-download on boot) |
+| `app.py` | FastAPI: `/` test bench, `/health`, `/transcribe`, `/run` |
+| `Dockerfile` | bakes Whistle weights + ffmpeg into the image |
 | `render.yaml` | Blueprint: Docker, `plan: free`, health check `/health` |
-| `requirements.txt` | deps |
 
-## Deploy (new Render account, no card)
+## Deploy
 
-1. Put this folder in a GitHub repo (this folder as repo root is fine).
-2. Render dashboard → **New +** → **Blueprint** → pick the repo (uses `render.yaml`).
-   - Or **New +** → **Web Service** → Runtime **Docker** → Instance **Free** → Health check `/health`.
-3. Deploy. Build pulls weights once (~1–3 min). Free service sleeps when idle.
+1. Repo: `github.com/DavidWilson895/cactus-mirage-whistle` (name kept from the first build; only Whistle is deployed now).
+2. Render → **New +** → **Blueprint** → pick the repo.
+   Manual path: **New + → Web Service → Docker → Free instance → Health check `/health`**.
+3. Build ~2 min. Free service sleeps when idle.
 
 ## Endpoints
 
-Health:
 ```bash
-curl https://YOUR-SERVICE.onrender.com/health
+GET  /health          {"ok":true,"engine":"whistle","cactus":"4.3.1"}
+
+POST /transcribe      multipart: file, [keywords], [language], [word_timestamps]
+POST /run             same as /transcribe (n8n friendly)
 ```
 
-Mirage — scene / objects / OCR / relations JSON:
-```bash
-curl -X POST https://YOUR-SERVICE.onrender.com/describe \
-  -F "file=@photo.jpg"
-```
+Example:
 
-Mirage — only what you need (fewer tokens, faster):
 ```bash
-curl -X POST https://YOUR-SERVICE.onrender.com/describe \
-  -F "file=@photo.jpg" \
-  -F "sections=objects,text" \
-  -F "fields=bbox,score" \
-  -F "mask_format=polygons" \
-  -F "language=de"
-```
-
-Mirage — force a decision from fixed labels:
-```bash
-curl -X POST https://YOUR-SERVICE.onrender.com/extract \
-  -F "file=@photo.jpg" \
-  -F 'schema={"damage":{"enum":["none","minor","major"]}}'
-```
-
-Whistle — transcript + language + timings:
-```bash
-curl -X POST https://YOUR-SERVICE.onrender.com/transcribe \
-  -F "file=@clip.wav" \
+curl -X POST https://cactus-mirage-whistle.onrender.com/transcribe \
+  -F "file=@call.mp3" \
+  -F "keywords=Britcall,Pemlix,Pronest,Protalk" \
   -F "word_timestamps=true"
 ```
 
-Whistle wants **16 kHz mono WAV**. Convert first:
-```bash
-ffmpeg -i input.mp3 -ar 16000 -ac 1 clip.wav
+Response:
+
+```json
+{"model":"whistle","result":{"text":"…","language":"en","words":[{"word":"Hi","start":0.1,"end":0.3,"probability":0.99}]},"input":{"bytes":129819,"filename":"call.mp3"}}
 ```
 
-Free RAM right away (optional):
-```bash
-curl -X POST https://YOUR-SERVICE.onrender.com/unload
-```
-
-## Why one model at a time
+## What it handles
 
 ```
-Mirage   ~22 MB weights · 512 px input · 107 ms on a phone CPU
-Whistle  ~17 MB weights · 16 kHz mono · 11 ms to first token on an M4 Pro
-Render free  512 MB RAM, shared CPU, sleeps when idle
+Formats    mp3, m4a, wav, ogg, flac, webm — anything ffmpeg reads
+Conversion 16 kHz mono WAV on the server (what Whistle expects)
+Limit      25 MB per upload
+Cleanup    temp files removed after every call
+Languages  English, German, French, Spanish, Italian, Dutch, Polish (auto-detected)
+Keywords   biases decoding toward brand names: "Britcall" instead of "Brett Call"
+Silence    returns an empty transcript, not an error
 ```
 
-Both fit alone with room for Python. Loading both is unnecessary — the API evicts the previous model on a switch, so RAM never stacks.
+## Speed on Render free (0.1 vCPU)
 
-## Expected feel on free tier
+```
+7 s clip    ~130 s wall
+30 s clip   ~5–6 min
+cold start  20–60 s (service sleeps when idle)
+```
 
-| Task | Expect |
-|---|---|
-| Mirage, one image | ~1–4 s warm; first call after sleep pays cold start (20–60 s) |
-| Whistle, 10–30 s clip | ~1–3 s warm |
-| Cold start | container boot + model load; weights are local, not downloaded |
+Batch-capable, not interactive. Same container on your PC runs it in a couple of seconds.
 
 ## Notes
 
-- 2-bit quants mean Mirage OCR is Latin-script only.
-- `cactus.transcribe` window-handles audio longer than 30 s.
-- Weights live in `/opt/cactus-cache` inside the image; container restarts don't re-download.
-- If a request needs more RAM later, drop `sections`/`fields`/`max_objects` to shrink Mirage output.
+- Weights are baked at build into `/opt/cactus-cache`, so restarts never re-download.
+- One transcription at a time (`asyncio.Lock`), so 512 MB never holds two decodes.
+- Blocking ffmpeg/cactus work runs in worker threads; `/health` answers instantly and Render's 5 s health check cannot kill a running job.
+- Errors come back as JSON `{"detail": "…"}` with 400 (bad audio) or 500 (engine bug).
+
+## If you later want Mirage back
+
+Mirage (vision) was removed on request. The earlier version lives in git history:
+
+```bash
+git log --oneline            # find the commit before "Whistle only"
+git show <sha>:app.py        # recover the vision endpoints
+```

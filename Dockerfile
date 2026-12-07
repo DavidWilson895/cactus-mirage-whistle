@@ -16,8 +16,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY requirements.txt .
 RUN pip install --upgrade pip && pip install -r requirements.txt
 
-# Bake Mirage (22 MB) + Whistle (17 MB) weights into the image once, at build.
-RUN mkdir -p /opt/cactus-cache && python -c "import cactus; cactus.Mirage(); cactus.Whistle()" \
+# Bake the 17 MB Whistle weights into the image once, at build.
+RUN mkdir -p /opt/cactus-cache && python -c "import cactus; cactus.Whistle()" \
   && chmod -R a+rX /opt/cactus-cache
 
 COPY app.py .
