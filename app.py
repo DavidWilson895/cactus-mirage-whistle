@@ -172,6 +172,27 @@ async def _mirage():
 
 
 @contextmanager
+def _temp_bytes(data: bytes):
+    fd, path = tempfile.mkstemp()
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+    except Exception:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        raise
+    try:
+        yield path
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+@contextmanager
 def _temp_upload(upload: UploadFile, fallback_suffix: str):
     data = upload.file.read()
     suffix = os.path.splitext(upload.filename or "")[1] or fallback_suffix
@@ -344,7 +365,7 @@ async def transcribe(
 
     async with _lock:
         await _unload()  # speech uses the module API; keep RAM flat
-        with _temp_upload(file, ".bin") as src:
+        with _temp_bytes(data) as src:
             dst = await asyncio.to_thread(_to_wav16k_sync, src)
             try:
                 result = await asyncio.to_thread(cactus.transcribe, dst, **kwargs)
