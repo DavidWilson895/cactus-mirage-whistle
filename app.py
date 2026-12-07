@@ -237,13 +237,16 @@ def debug():
 
 @app.post("/transcribe")
 async def transcribe(
+    request: Request,
     file: UploadFile = File(...),
     language: str = Form(""),
     keywords: str = Form(""),
     word_timestamps: str = Form("false"),
 ):
     data = _read_upload(file)
-    want_times = str(word_timestamps).strip().lower() in {"1", "true", "yes", "on"}
+    q = request.query_params.get("word_timestamps", "")
+    raw = f"{word_timestamps} {q}".strip().lower()
+    want_times = any(v in raw.split() for v in {"1", "true", "yes", "on"})
     kwargs = {"word_timestamps": want_times}
     if language.strip():
         kwargs["language"] = language.strip()
@@ -280,13 +283,18 @@ async def transcribe(
 
 @app.post("/run")
 async def run(
+    request: Request,
     file: UploadFile = File(...),
     language: str = Form(""),
     keywords: str = Form(""),
     word_timestamps: str = Form("false"),
 ):
     return await transcribe(
-        file=file, language=language, keywords=keywords, word_timestamps=word_timestamps
+        request=request,
+        file=file,
+        language=language,
+        keywords=keywords,
+        word_timestamps=word_timestamps,
     )
 
 
