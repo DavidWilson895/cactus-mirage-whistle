@@ -1,18 +1,21 @@
 """Cactus API for Render — Mirage (vision) + Whistle (speech), one model at a time.
 
 Endpoints
-  GET  /health          loaded model + versions
-  POST /describe        image -> Mirage JSON   (multipart: file, optional language/sections/fields/mask_format)
-  POST /transcribe      audio -> Whistle JSON  (multipart: file, optional language/keywords/word_timestamps)
-  POST /extract         image + schema -> Mirage form decision (multipart/json)
+  GET  /health          instant, never touches a model (safe for Render health checks)
+  POST /describe        image -> Mirage JSON
+  POST /extract         image + JSON schema -> Mirage form decision
+  POST /transcribe      audio -> Whistle JSON
   POST /unload          free the loaded model
 
-Memory contract
-  only one model is resident at a time; switching unloads the previous one first.
-  uploaded "case files" are written to a temp path and deleted in a finally block.
-  weights stay on disk (baked into the image) so nothing is re-downloaded.
+Memory / CPU contract
+  - only one model is resident; switching unloads the previous one first
+  - one inference runs at a time (semaphore) so 512 MB never stacks requests
+  - blocking cactus calls run in a worker thread, so /health stays fast and
+    Render's 5 s health check cannot kill the instance mid-inference
+  - uploaded "case files" are deleted in a finally block; weights stay on disk
 """
 
+import asyncio
 import gc
 import json
 import os
@@ -23,30 +26,35 @@ import cactus
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import JSONResponse
 
-app = FastAPI(title="Cactus Mirage + Whistle", version="1.1.0")
-
-# ---------------------------------------------------------------- model slot
+app = FastAPI(title="Cactus Mirage + Whistle", version="1.2.0")
 
 _state = {"name": None, "model": None}
+_lock = asyncio.Lock()
+_unload_lock = asyncio.Lock()
 
 
-def _unload():
+def _unload_sync():
     _state["model"] = None
     _state["name"] = None
     gc.collect()
 
 
-def _mirage():
-    """Return the resident Mirage instance, loading it if needed."""
+async def _unload():
+    async with _unload_lock:
+        await asyncio.to_thread(_unload_sync)
+
+
+def _mirage_sync():
     if _state["name"] == "mirage" and _state["model"] is not None:
         return _state["model"]
-    _unload()  # evict whatever else is loaded before allocating a new model
+    _unload_sync()
     _state["model"] = cactus.Mirage()
     _state["name"] = "mirage"
     return _state["model"]
 
 
-# ------------------------------------------------------------- temp handling
+async def _mirage():
+    return await asyncio.to_thread(_mirage_sync)
 
 
 @contextmanager
@@ -67,7 +75,7 @@ def _temp_upload(upload: UploadFile, fallback_suffix: str):
         yield path
     finally:
         try:
-            os.remove(path)  # case file cleaned up, always
+            os.remove(path)
         except OSError:
             pass
 
@@ -79,11 +87,10 @@ def _csv(value):
     return parts or None
 
 
-# ------------------------------------------------------------------ endpoints
-
-
 @app.get("/health")
 def health():
+    # Deliberately sync, trivial, no model access: must answer in milliseconds
+    # even while a inference thread is busy on a 0.1 vCPU free instance.
     return {
         "ok": True,
         "loaded": _state["name"],
@@ -93,8 +100,8 @@ def health():
 
 
 @app.post("/unload")
-def unload():
-    _unload()
+async def unload():
+    await _unload()
     return {"ok": True, "loaded": None}
 
 
@@ -107,7 +114,6 @@ async def describe(
     mask_format: str = Form(""),
     max_objects: int = Form(0),
 ):
-    vision = _mirage()
     kwargs = {}
     if language.strip():
         kwargs["language"] = language.strip()
@@ -120,8 +126,10 @@ async def describe(
     if max_objects > 0:
         kwargs["max_objects"] = max_objects
 
-    with _temp_upload(file, ".jpg") as path:
-        result = vision.describe(path, **kwargs)
+    async with _lock:
+        vision = await _mirage()
+        with _temp_upload(file, ".jpg") as path:
+            result = await asyncio.to_thread(vision.describe, path, **kwargs)
     return JSONResponse({"model": "mirage", "result": result})
 
 
@@ -131,16 +139,16 @@ async def extract(
     schema: str = Form(...),
     language: str = Form(""),
 ):
-    """schema is a JSON object, e.g. {"sign":{"enum":["stop","yield"]}}"""
     try:
         parsed = json.loads(schema)
     except json.JSONDecodeError as e:
         raise HTTPException(status_code=400, detail=f"schema is not valid JSON: {e}")
 
-    vision = _mirage()
     kwargs = {"language": language.strip()} if language.strip() else {}
-    with _temp_upload(file, ".jpg") as path:
-        result = vision.extract(path, parsed, **kwargs)
+    async with _lock:
+        vision = await _mirage()
+        with _temp_upload(file, ".jpg") as path:
+            result = await asyncio.to_thread(vision.extract, path, parsed, **kwargs)
     return JSONResponse({"model": "mirage", "result": result})
 
 
@@ -151,15 +159,16 @@ async def transcribe(
     keywords: str = Form(""),
     word_timestamps: bool = Form(False),
 ):
-    _unload()  # speech runs through the module API, keep RAM free for it
     kwargs = {"word_timestamps": word_timestamps}
     if language.strip():
         kwargs["language"] = language.strip()
     if _csv(keywords):
         kwargs["keywords"] = _csv(keywords)
 
-    with _temp_upload(file, ".wav") as path:
-        result = cactus.transcribe(path, **kwargs)
+    async with _lock:
+        await _unload()  # speech uses the module API; keep RAM flat
+        with _temp_upload(file, ".wav") as path:
+            result = await asyncio.to_thread(cactus.transcribe, path, **kwargs)
     return JSONResponse({"model": "whistle", "result": result})
 
 
@@ -170,14 +179,17 @@ async def run(
     prompt: str = Form(""),
     language: str = Form(""),
 ):
-    """Single dispatch endpoint. model=describe|transcribe."""
     name = model.strip().lower()
     if name in {"mirage", "describe", "vision"}:
         if file is None:
             raise HTTPException(status_code=400, detail="describe needs an image file")
-        return await describe(file=file, language=language, sections="", fields="", mask_format="", max_objects=0)
+        return await describe(
+            file=file, language=language, sections="", fields="", mask_format="", max_objects=0
+        )
     if name in {"whistle", "transcribe", "audio"}:
         if file is None:
             raise HTTPException(status_code=400, detail="transcribe needs an audio file")
-        return await transcribe(file=file, language=language, keywords="", word_timestamps=False)
+        return await transcribe(
+            file=file, language=language, keywords="", word_timestamps=False
+        )
     raise HTTPException(status_code=400, detail="model must be mirage/describe or whistle/transcribe")
