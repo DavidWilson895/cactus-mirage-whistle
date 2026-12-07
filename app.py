@@ -21,7 +21,9 @@ import asyncio
 import os
 import subprocess
 import tempfile
+import time
 import traceback
+from collections import deque
 from contextlib import contextmanager
 
 import cactus
@@ -32,6 +34,15 @@ app = FastAPI(title="Cactus Whistle", version="2.0.0")
 
 MAX_UPLOAD = 25 * 1024 * 1024  # 25 MB
 _lock = asyncio.Lock()
+
+STARTED = time.time()
+EVENTS = deque(maxlen=40)
+
+
+def _log(msg: str):
+    line = f"{time.strftime('%H:%M:%S')} {msg}"
+    EVENTS.append(line)
+    print(line, flush=True)
 
 PAGE = """<!doctype html>
 <html lang="en">
@@ -168,10 +179,16 @@ def _read_upload(upload: UploadFile) -> bytes:
 
 def _to_wav16k_sync(src: str) -> str:
     dst = tempfile.mktemp(suffix=".wav")
-    proc = subprocess.run(
-        ["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-ar", "16000", "-ac", "1", dst],
-        capture_output=True, timeout=180,
-    )
+    _log(f"ffmpeg start in={os.path.getsize(src)}B")
+    try:
+        proc = subprocess.run(
+            ["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", src, "-ar", "16000", "-ac", "1", dst],
+            capture_output=True, stdin=subprocess.DEVNULL, timeout=60,
+        )
+    except subprocess.TimeoutExpired:
+        _log("ffmpeg TIMEOUT 60s")
+        raise HTTPException(status_code=400, detail="ffmpeg timed out decoding this audio")
+    _log(f"ffmpeg exit={proc.returncode} out={os.path.getsize(dst) if os.path.exists(dst) else 'none'}B")
     if proc.returncode != 0 or not os.path.exists(dst) or os.path.getsize(dst) < 1000:
         msg = (proc.stderr or b"").decode("utf-8", "ignore").strip()[-400:]
         try:
@@ -203,6 +220,17 @@ def health():
     }
 
 
+@app.get("/debug")
+def debug():
+    return {
+        "pid": os.getpid(),
+        "uptime_s": int(time.time() - STARTED),
+        "lock": "busy" if _lock.locked() else "free",
+        "tasks": len(asyncio.all_tasks()),
+        "events": list(EVENTS),
+    }
+
+
 @app.post("/transcribe")
 async def transcribe(
     file: UploadFile = File(...),
@@ -217,13 +245,18 @@ async def transcribe(
     if _csv(keywords):
         kwargs["keywords"] = _csv(keywords)
 
+    _log(f"transcribe in {len(data)}B lock={'busy' if _lock.locked() else 'free'}")
     async with _lock:
+        _log("lock acquired")
         with _temp_bytes(data) as src:
             dst = await asyncio.to_thread(_to_wav16k_sync, src)
             try:
+                _log("model start")
                 result = await asyncio.to_thread(cactus.transcribe, dst, **kwargs)
+                _log("model done")
             except Exception as e:
                 traceback.print_exc()
+                _log(f"model error {type(e).__name__}")
                 raise HTTPException(status_code=500, detail=f"{type(e).__name__}: {e}")
             finally:
                 try:
