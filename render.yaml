@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: cactus-mirage-whistle
+    runtime: docker
+    plan: free
+    region: oregon
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: PORT
+        value: "10000"
