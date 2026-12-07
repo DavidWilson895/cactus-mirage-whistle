@@ -1,32 +1,42 @@
 """Cactus API for Render — Mirage (vision) + Whistle (speech), one model at a time.
 
 Endpoints
-  GET  /health          instant, never touches a model (safe for Render health checks)
+  GET  /                browser test bench
+  GET  /health          instant, never touches a model
   POST /describe        image -> Mirage JSON
   POST /extract         image + JSON schema -> Mirage form decision
-  POST /transcribe      audio -> Whistle JSON
+  POST /transcribe      audio -> Whistle JSON (any format, converted to 16 kHz mono)
   POST /unload          free the loaded model
 
-Memory / CPU contract
-  - only one model is resident; switching unloads the previous one first
-  - one inference runs at a time (semaphore) so 512 MB never stacks requests
-  - blocking cactus calls run in a worker thread, so /health stays fast and
-    Render's 5 s health check cannot kill the instance mid-inference
-  - uploaded "case files" are deleted in a finally block; weights stay on disk
+Robustness
+  - images are decoded with Pillow, EXIF-rotated, downscaled to 1280 px, sent as RGB
+  - audio is converted with ffmpeg to 16 kHz mono WAV, so mp3/m4a/44.1 kHz all work
+  - every failure returns JSON: {"error": "...", "detail": "..."} (never a bare 500 body)
+  - one inference at a time; blocking work runs off the event loop
 """
 
 import asyncio
 import gc
+import io
 import json
 import os
+import subprocess
 import tempfile
+import traceback
 from contextlib import contextmanager
 
 import cactus
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse
+from PIL import Image, ImageOps
 
-app = FastAPI(title="Cactus Mirage + Whistle", version="1.3.0")
+app = FastAPI(title="Cactus Mirage + Whistle", version="1.4.0")
+
+MAX_UPLOAD = 25 * 1024 * 1024      # 25 MB
+MAX_IMAGE_SIDE = 1280              # Mirage works at 512 px internally; feed it sane pixels
+_state = {"name": None, "model": None}
+_lock = asyncio.Lock()
+_unload_lock = asyncio.Lock()
 
 PAGE = """<!doctype html>
 <html lang="en">
@@ -53,6 +63,7 @@ PAGE = """<!doctype html>
   pre { margin:12px 0 0; padding:10px; min-height:60px; max-height:420px; overflow:auto; white-space:pre-wrap;
         word-break:break-word; background:#0a121f; border:1px solid #1d2a41; border-radius:8px;
         font:12px/1.45 ui-monospace,Consolas,monospace; color:#b7c8e0; }
+  pre.bad { border-color:#5a2530; color:#ffb3bd; }
   .hint { color:#7f93ad; font-size:12px; margin:0 0 10px; }
 </style>
 </head>
@@ -64,7 +75,7 @@ PAGE = """<!doctype html>
 <main>
   <section>
     <h2><span>Mirage</span> · image → JSON</h2>
-    <p class="hint">Scene, objects, OCR, relations. 512 px input, Latin script OCR only.</p>
+    <p class="hint">Any common image (jpg, png, webp, heic). Auto-resized before inference.</p>
     <input type="file" id="image-file" accept="image/*">
     <button id="image-btn" onclick="send('image')">Describe image</button>
     <pre id="image-out">No result yet.</pre>
@@ -72,22 +83,29 @@ PAGE = """<!doctype html>
 
   <section>
     <h2><span>Whistle</span> · audio → transcript</h2>
-    <p class="hint">16 kHz mono WAV is best. Other rates work only with the mic extra, so convert first.</p>
-    <input type="file" id="audio-file" accept="audio/*,.wav,.mp3,.m4a">
+    <p class="hint">Any format — mp3, m4a, wav, ogg. Converted to 16 kHz mono on the server.</p>
+    <input type="file" id="audio-file" accept="audio/*,.wav,.mp3,.m4a,.ogg,.flac">
     <input type="text" id="audio-keywords" placeholder="Keywords (optional) — e.g. Britcall, Pemlix">
     <button id="audio-btn" onclick="send('audio')">Transcribe audio</button>
     <pre id="audio-out">No result yet.</pre>
   </section>
 </main>
 <script>
+function human(bytes) {
+  if (bytes > 1048576) return (bytes / 1048576).toFixed(1) + ' MB';
+  return Math.round(bytes / 1024) + ' KB';
+}
 async function send(kind) {
   const fileEl = document.getElementById(kind + '-file');
   const out = document.getElementById(kind + '-out');
   const btn = document.getElementById(kind + '-btn');
-  if (!fileEl.files[0]) { out.textContent = 'Pick a file first.'; return; }
+  const file = fileEl.files[0];
+  out.classList.remove('bad');
+  if (!file) { out.textContent = 'Pick a file first.'; return; }
+  if (file.size > 25 * 1048576) { out.classList.add('bad'); out.textContent = 'File is ' + human(file.size) + ' — limit is 25 MB.'; return; }
 
   const fd = new FormData();
-  fd.append('file', fileEl.files[0]);
+  fd.append('file', file);
   if (kind === 'audio') {
     fd.append('word_timestamps', 'true');
     const kw = document.getElementById('audio-keywords').value.trim();
@@ -97,7 +115,7 @@ async function send(kind) {
   btn.disabled = true;
   const t0 = Date.now();
   const tick = () => {
-    out.textContent = 'Working… ' + Math.round((Date.now() - t0) / 1000) + 's\\n\\nFree tier is slow; warm calls take 2–4 min. Leave the tab open.';
+    out.textContent = 'Working… ' + Math.round((Date.now() - t0) / 1000) + 's  (' + human(file.size) + ')\\n\\nFree tier is slow; warm calls take 2–4 min. Leave the tab open.';
   };
   tick();
   const timer = setInterval(tick, 1000);
@@ -108,9 +126,11 @@ async function send(kind) {
     let pretty = txt;
     try { pretty = JSON.stringify(JSON.parse(txt), null, 2); } catch (e) {}
     clearInterval(timer);
+    out.classList.toggle('bad', !r.ok);
     out.textContent = r.status + ' · ' + ((Date.now() - t0) / 1000).toFixed(1) + 's' + (r.ok ? '' : ' (failed)') + '\\n\\n' + pretty;
   } catch (e) {
     clearInterval(timer);
+    out.classList.add('bad');
     out.textContent = 'Request failed: ' + e.message + '\\n\\nIf it was a cold start, try once more.';
   } finally {
     btn.disabled = false;
@@ -121,13 +141,7 @@ async function send(kind) {
 </html>"""
 
 
-@app.get("/", response_class=HTMLResponse)
-def index():
-    return PAGE
-
-_state = {"name": None, "model": None}
-_lock = asyncio.Lock()
-_unload_lock = asyncio.Lock()
+# ---------------------------------------------------------------- model slot
 
 
 def _unload_sync():
@@ -152,6 +166,9 @@ def _mirage_sync():
 
 async def _mirage():
     return await asyncio.to_thread(_mirage_sync)
+
+
+# ------------------------------------------------------------- temp handling
 
 
 @contextmanager
@@ -184,10 +201,58 @@ def _csv(value):
     return parts or None
 
 
+def _read_upload(upload: UploadFile) -> bytes:
+    data = upload.file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="uploaded file is empty")
+    if len(data) > MAX_UPLOAD:
+        raise HTTPException(status_code=413, detail=f"file is {len(data)//1024} KB, limit is 25 MB")
+    return data
+
+
+def _prepare_image_sync(data: bytes) -> Image.Image:
+    try:
+        img = Image.open(io.BytesIO(data))
+        img.load()
+    except Exception as e:
+        raise HTTPException(
+            status_code=400,
+            detail=f"could not read image ({type(e).__name__}). Send jpg, png or webp; iPhone HEIC must be exported first.",
+        )
+    img = ImageOps.exif_transpose(img)
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+    if max(img.size) > MAX_IMAGE_SIDE:
+        img.thumbnail((MAX_IMAGE_SIDE, MAX_IMAGE_SIDE), Image.LANCZOS)
+    return img
+
+
+def _to_wav16k_sync(src: str) -> str:
+    dst = tempfile.mktemp(suffix=".wav")
+    proc = subprocess.run(
+        ["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-ar", "16000", "-ac", "1", dst],
+        capture_output=True, timeout=180,
+    )
+    if proc.returncode != 0 or not os.path.exists(dst) or os.path.getsize(dst) < 1000:
+        msg = (proc.stderr or b"").decode("utf-8", "ignore").strip()[-400:]
+        try:
+            os.remove(dst)
+        except OSError:
+            pass
+        raise HTTPException(status_code=400, detail=f"ffmpeg could not decode this audio: {msg or 'unknown error'}")
+    return dst
+
+
+# ------------------------------------------------------------------ endpoints
+
+
+@app.get("/", response_class=HTMLResponse)
+def index():
+    return PAGE
+
+
 @app.get("/health")
 def health():
-    # Deliberately sync, trivial, no model access: must answer in milliseconds
-    # even while a inference thread is busy on a 0.1 vCPU free instance.
     return {
         "ok": True,
         "loaded": _state["name"],
@@ -211,6 +276,7 @@ async def describe(
     mask_format: str = Form(""),
     max_objects: int = Form(0),
 ):
+    data = _read_upload(file)
     kwargs = {}
     if language.strip():
         kwargs["language"] = language.strip()
@@ -224,10 +290,16 @@ async def describe(
         kwargs["max_objects"] = max_objects
 
     async with _lock:
-        vision = await _mirage()
-        with _temp_upload(file, ".jpg") as path:
-            result = await asyncio.to_thread(vision.describe, path, **kwargs)
-    return JSONResponse({"model": "mirage", "result": result})
+        try:
+            img = await asyncio.to_thread(_prepare_image_sync, data)
+            vision = await _mirage()
+            result = await asyncio.to_thread(vision.describe, img, **kwargs)
+        except HTTPException:
+            raise
+        except Exception as e:
+            traceback.print_exc()
+            raise HTTPException(status_code=500, detail=f"{type(e).__name__}: {e}")
+    return JSONResponse({"model": "mirage", "result": result, "image": {"w": img.size[0], "h": img.size[1]}})
 
 
 @app.post("/extract")
@@ -241,11 +313,18 @@ async def extract(
     except json.JSONDecodeError as e:
         raise HTTPException(status_code=400, detail=f"schema is not valid JSON: {e}")
 
+    data = _read_upload(file)
     kwargs = {"language": language.strip()} if language.strip() else {}
     async with _lock:
-        vision = await _mirage()
-        with _temp_upload(file, ".jpg") as path:
-            result = await asyncio.to_thread(vision.extract, path, parsed, **kwargs)
+        try:
+            img = await asyncio.to_thread(_prepare_image_sync, data)
+            vision = await _mirage()
+            result = await asyncio.to_thread(vision.extract, img, parsed, **kwargs)
+        except HTTPException:
+            raise
+        except Exception as e:
+            traceback.print_exc()
+            raise HTTPException(status_code=500, detail=f"{type(e).__name__}: {e}")
     return JSONResponse({"model": "mirage", "result": result})
 
 
@@ -256,6 +335,7 @@ async def transcribe(
     keywords: str = Form(""),
     word_timestamps: bool = Form(False),
 ):
+    data = _read_upload(file)
     kwargs = {"word_timestamps": word_timestamps}
     if language.strip():
         kwargs["language"] = language.strip()
@@ -264,8 +344,18 @@ async def transcribe(
 
     async with _lock:
         await _unload()  # speech uses the module API; keep RAM flat
-        with _temp_upload(file, ".wav") as path:
-            result = await asyncio.to_thread(cactus.transcribe, path, **kwargs)
+        with _temp_upload(file, ".bin") as src:
+            dst = await asyncio.to_thread(_to_wav16k_sync, src)
+            try:
+                result = await asyncio.to_thread(cactus.transcribe, dst, **kwargs)
+            except Exception as e:
+                traceback.print_exc()
+                raise HTTPException(status_code=500, detail=f"{type(e).__name__}: {e}")
+            finally:
+                try:
+                    os.remove(dst)
+                except OSError:
+                    pass
     return JSONResponse({"model": "whistle", "result": result})
 
 
@@ -290,3 +380,9 @@ async def run(
             file=file, language=language, keywords="", word_timestamps=False
         )
     raise HTTPException(status_code=400, detail="model must be mirage/describe or whistle/transcribe")
+
+
+@app.exception_handler(Exception)
+async def unhandled(request: Request, exc: Exception):
+    traceback.print_exc()
+    return JSONResponse(status_code=500, content={"error": type(exc).__name__, "detail": str(exc)})

@@ -7,15 +7,16 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+# ffmpeg: turns any uploaded audio into 16 kHz mono for Whistle.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates \
+      ffmpeg \
   && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
 RUN pip install --upgrade pip && pip install -r requirements.txt
 
 # Bake Mirage (22 MB) + Whistle (17 MB) weights into the image once, at build.
-# Baked as a non-root, world-readable cache so runtime never re-downloads.
 RUN mkdir -p /opt/cactus-cache && python -c "import cactus; cactus.Mirage(); cactus.Whistle()" \
   && chmod -R a+rX /opt/cactus-cache
 
