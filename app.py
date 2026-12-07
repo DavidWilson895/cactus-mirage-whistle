@@ -222,11 +222,15 @@ def health():
 
 @app.get("/debug")
 def debug():
+    try:
+        tasks = len(asyncio.all_tasks(asyncio.get_running_loop()))
+    except RuntimeError:
+        tasks = None
     return {
         "pid": os.getpid(),
         "uptime_s": int(time.time() - STARTED),
         "lock": "busy" if _lock.locked() else "free",
-        "tasks": len(asyncio.all_tasks()),
+        "tasks": tasks,
         "events": list(EVENTS),
     }
 
